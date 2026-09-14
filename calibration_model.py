@@ -34,6 +34,7 @@ _param_ini: list = []
 _param_ini_val: list = []
 _paramval: dict = {}
 _no_calib: list = []
+_no_calib_to_idx: dict = {}  # Mapping from experiment number to array index
 _infoset: np.ndarray = None
 _tempref: float = 23
 _S0_init: float = 200
@@ -274,7 +275,8 @@ def simul(param_opt, selected_exps=None):
     simuy = []
 
     for idx in selected_exps:
-        k = idx
+        # Map experiment number to array index
+        k = _no_calib_to_idx[idx]
         sucre0 = _s0[k]
         x0 = np.array([_n0[k], 1e9, 0, 0, 0, 0, 0])
 
@@ -357,7 +359,7 @@ def cmin(param, selected_exps=None):
 
     exp_idx = 0
     for orig_idx in selected_exps:
-        k = orig_idx
+        k = _no_calib_to_idx[orig_idx]  # Map experiment number to array index
         tt = simut[exp_idx]
         vv = simuy[exp_idx][:, -1]
 
@@ -493,11 +495,16 @@ def initialize(config: CalibrationConfig):
 def _load_calibration_data(path_data):
     """Load all experimental data from files."""
     global _datatime, _s0, _tf, _tadd, _temp, _n0, _datatime_iaa, _data_iaa
-    global _datatime_iaa_aug, _data_iaa_aug, _nbcurve, _datatemperature, _no_calib
+    global _datatime_iaa_aug, _data_iaa_aug, _nbcurve, _datatemperature, _no_calib, _no_calib_to_idx
 
     if not _no_calib:
         _no_calib.clear()
         _no_calib.extend([1, 2, 3, 4, 6, 7, 9, 10, 11])
+
+    # Create mapping from experiment number to array index
+    _no_calib_to_idx.clear()
+    for idx, exp_num in enumerate(_no_calib):
+        _no_calib_to_idx[exp_num] = idx
 
     _datatime.clear()
     _s0.clear()
