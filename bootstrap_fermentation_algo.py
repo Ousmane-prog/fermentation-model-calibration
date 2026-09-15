@@ -29,7 +29,7 @@ METHOD_NAME = "Nelder-Mead"
 OUTPUT_CSV = "./bootstrap_parameters.csv"
 
 # Calibration experiments
-NO_CALIB = [1, 2, 3, 4, 6, 7, 9, 10, 11]
+NO_CALIB = [1, 2, 3, 4, 6, 7, 9, 10, 11] 
 
 # Initial parameter guess
 PARAM0 = (50, 0.45, 50, 150, 30)
@@ -59,7 +59,7 @@ def worker_bootstrap(args):
         method_name=METHOD_NAME,
         random_seed=RANDOM_SEED,
         param0=param_start,
-        xatol=1e-2,
+        xatol=1e-4,
         maxiter=5000,
         maxfev=5000,
     )
