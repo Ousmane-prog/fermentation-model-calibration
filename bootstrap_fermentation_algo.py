@@ -21,7 +21,7 @@ from calibration_model import CalibrationConfig
 
 # Configuration
 RANDOM_SEED = 42
-N_BOOT = 10  # Start with 10 for testing; increase for production
+N_BOOT = 500  # Start with 10 for testing; increase for production
 N_JOBS = int(os.environ.get("SLURM_CPUS_PER_TASK", 20))
 PATH_DATA = './donnees'
 PARAM_FILE = "./param_CCM_model.pickle"

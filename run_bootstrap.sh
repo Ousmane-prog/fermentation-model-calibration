@@ -1,5 +1,5 @@
 #!/bin/bash
-#SBATCH --job-name=model's parameters estimation via bootstrap
+#SBATCH --job-name=model_parameters_estimation_via_bootstrap
 #SBATCH --partition=cpu-dedicated
 #SBATCH -A dedicated-cpu@inrae
 #SBATCH --cpus-per-task=50
