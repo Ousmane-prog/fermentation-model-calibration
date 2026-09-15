@@ -216,9 +216,3 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-
-# txt files
-*.txt
-*.pck
-# Data files
-donnees/
