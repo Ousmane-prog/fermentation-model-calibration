@@ -5,145 +5,177 @@ This script:
 1. Defines the calibration fermentations.
 2. Generates bootstrap samples with replacement.
 3. Calibrates the model on each bootstrap sample in parallel.
-4. Saves parameter estimates to CSV.
+4. Saves parameter estimates to bootstrap_results.csv.
+
+Plotting (parameter histograms, prediction envelopes) is done separately
+by bootstrap_plots.py, run after this script has produced its CSV.
 """
 
 from __future__ import annotations
 
 import time
 from multiprocessing import Pool, Value, Lock
+
 import numpy as np
 import pandas as pd
-import os
 
 import calibration_model as model
 from calibration_model import CalibrationConfig
 
-# Configuration
+
+# ---------------------------------------------------------------------
+# User configuration
+# ---------------------------------------------------------------------
 RANDOM_SEED = 42
-N_BOOT = 500  # Start with 10 for testing; increase for production
-N_JOBS = int(os.environ.get("SLURM_CPUS_PER_TASK", 20))
+N_BOOT = 10
+N_JOBS = 20
 PATH_DATA = './donnees'
 PARAM_FILE = "./param_CCM_model.pickle"
 METHOD_NAME = "Nelder-Mead"
-OUTPUT_CSV = "./bootstrap_parameters.csv"
 
-# Calibration experiments
-NO_CALIB = [1, 2, 3, 4, 6, 7, 9, 10, 11] 
+# Calibration subset: same fermentations as calib_new.py, no validation split.
+NO_CALIB = [1, 2, 3, 4, 6, 7, 9, 10, 11]
 
-# Initial parameter guess
-PARAM0 = (50, 0.45, 50, 150, 30)
+print(f"Calibration set ({len(NO_CALIB)} experiments): {NO_CALIB}")
 
-# Global counter for progress tracking
-counter = None
-counter_lock = None
+
+
+# If True, first fit once on NO_CALIB and use that optimum as the bootstrap initial point.
+# If False, all bootstrap optimizations start from PARAM0.
+START_FROM_FULL_CALIBRATION = False
+PARAM0 = np.array([50, 0.45, 50, 150, 30], dtype=float)
+
+counter = Value("i", 0)
+counter_lock = Lock()
 
 
 def worker_bootstrap(args):
-    """
-    One bootstrap calibration, executed in a worker process.
-    
-    Args:
-        args: Tuple of (bootstrap_id, random_seed, initial_params)
-    
-    Returns:
-        Dictionary with calibration results
-    """
+
     b, seed, param_start = args
     t_start = time.time()
 
-    # Initialize model in this worker process
+    # ---------------------------------------------------------
+    # Initialize model
+    # ---------------------------------------------------------
     cfg = CalibrationConfig(
         path_data=PATH_DATA,
         param_file=PARAM_FILE,
         method_name=METHOD_NAME,
         random_seed=RANDOM_SEED,
+        param0=tuple(PARAM0),
+        xatol=1e-2,
+        maxiter=5000,
+        maxfev=5000,
+    )
+
+    model.initialize(cfg)
+
+    # ---------------------------------------------------------
+    # Bootstrap sampling
+    # ---------------------------------------------------------
+    rng = np.random.default_rng(seed)
+
+    sample = rng.choice(
+        NO_CALIB,
+        size=len(NO_CALIB),
+        replace=True
+    ).astype(int).tolist()
+
+    # ---------------------------------------------------------
+    # Calibration on bootstrap sample
+    # ---------------------------------------------------------
+    result = model.calibrate(
+        sample,
         param0=param_start,
-        xatol=1e-4,
+        bootstrap_mode=True
+    )
+
+    cost_calib = float(result.fun)
+
+    elapsed = time.time() - t_start
+
+    # ---------------------------------------------------------
+    # Progress monitoring
+    # ---------------------------------------------------------
+    with counter_lock:
+
+        counter.value += 1
+        done = counter.value
+
+    print(
+        f"[{done}/{N_BOOT}] "
+        f"boot={b} | "
+        f"time={elapsed:.1f}s | "
+        f"success={result.success} | "
+        f"Jcalib={cost_calib:.6g}",
+        flush=True,
+    )
+
+    # ---------------------------------------------------------
+    # Return
+    # ---------------------------------------------------------
+    return {
+
+        "bootstrap": b,
+
+        "success": result.success,
+
+        "cost_calib": cost_calib,
+
+        "p1_transition": float(result.x[0]),
+        "p2_hIAA": float(result.x[1]),
+        "p3_kIAA_1": float(result.x[2]),
+        "p4_kIAA_2": float(result.x[3]),
+        "p5_kIAA_3": float(result.x[4]),
+
+        "sample": sample,
+
+        "elapsed_s": elapsed,
+    }
+
+def main() -> None:
+    total_start = time.time()
+
+    cfg = CalibrationConfig(
+        path_data=PATH_DATA,
+        param_file=PARAM_FILE,
+        method_name=METHOD_NAME,
+        random_seed=RANDOM_SEED,
+        param0=tuple(PARAM0),
+        xatol=1e-2,
         maxiter=5000,
         maxfev=5000,
     )
     model.initialize(cfg)
 
-    # Generate bootstrap sample with replacement
-    rng = np.random.default_rng(seed)
-    sample = rng.choice(NO_CALIB, size=len(NO_CALIB), replace=True).astype(int).tolist()
+    print(f"Calibration set ({len(NO_CALIB)} experiments): {NO_CALIB}")
+    print(f"N_BOOT={N_BOOT}, N_JOBS={N_JOBS}")
 
-    # Calibrate on this sample
-    result = model.calibrate(sample, param0=param_start, bootstrap_mode=True)
-    elapsed = time.time() - t_start
+    if START_FROM_FULL_CALIBRATION:
+        print("Running one full calibration to initialize bootstrap...")
+        res0 = model.calibrate(NO_CALIB, param0=tuple(PARAM0), bootstrap_mode=False)
+        param_start = tuple(float(x) for x in res0.x)
+        print(f"Initial full calibration cost={res0.fun:.6g}, params={param_start}")
+    else:
+        param_start = tuple(float(x) for x in PARAM0)
 
-    # Update progress counter
-    with counter_lock:
-        counter.value += 1
-        done = counter.value
+    seeds = [RANDOM_SEED + 1000 + b for b in range(N_BOOT)]
+    args = [(b + 1, seeds[b], param_start) for b in range(N_BOOT)]
 
-    print(
-        f"[{done}/{N_BOOT}] bootstrap={b} | "
-        f"time={elapsed:.1f}s | success={result.success} | cost={result.fun:.6g}",
-        flush=True,
-    )
+    print("Starting parallel bootstrap...")
+    with Pool(processes=N_JOBS) as pool:
+        bootstrap_results = pool.map(worker_bootstrap, args)
 
-    # Return results
-    return {
-        "bootstrap_id": b,
-        "success": result.success,
-        "cost": float(result.fun),
-        "p1_transition": float(result.x[0]),
-        "p2_hIAA_1": float(result.x[1]),
-        "p3_hIAA_2": float(result.x[2]),
-        "p4_kIAA": float(result.x[3]),
-        "sample": str(sample),
-        "elapsed_s": elapsed,
-    }
+    df_boot = pd.DataFrame(bootstrap_results)
+    df_boot.to_csv("bootstrap_results.csv", index=False)
+    print("Saved: bootstrap_results.csv")
 
+    print("\nBootstrap summary:")
+    print(df_boot[["cost_calib", "p1_transition", "p2_hIAA", "p3_kIAA_1", "p4_kIAA_2", "p5_kIAA_3", "elapsed_s"]].describe())
 
-def main():
-    """
-    Run bootstrap calibration in parallel and save results to CSV.
-    """
-    global counter, counter_lock
-    
-    print(f"Starting bootstrap calibration with {N_BOOT} replicates using {N_JOBS} jobs")
-    print(f"Calibration set: {NO_CALIB}")
-    print(f"Output file: {OUTPUT_CSV}")
-    print()
-
-    # Initialize global counter for progress tracking
-    counter = Value('i', 0)
-    counter_lock = Lock()
-
-    # Prepare work items
-    work_items = []
-    for b in range(N_BOOT):
-        seed = RANDOM_SEED + b
-        work_items.append((b, seed, PARAM0))
-
-    # Run bootstrap in parallel
-    start_time = time.time()
-    with Pool(N_JOBS) as pool:
-        results = pool.map(worker_bootstrap, work_items)
-    total_time = time.time() - start_time
-
-    # Convert results to DataFrame
-    df = pd.DataFrame(results)
-    
-    # Save to CSV
-    df.to_csv(OUTPUT_CSV, index=False)
-    print(f"\n✓ Results saved to: {OUTPUT_CSV}")
-    print(f"✓ Total time: {total_time:.1f}s ({total_time/N_BOOT:.1f}s per bootstrap)")
-    
-    # Print summary statistics
-    print("\nSummary Statistics:")
-    print(f"  Successful calibrations: {df['success'].sum()}/{N_BOOT}")
-    print(f"  Mean cost: {df['cost'].mean():.6g} (std: {df['cost'].std():.6g})")
-    print(f"\nParameter Statistics:")
-    print(f"  transition: {df['p1_transition'].mean():.4f} ± {df['p1_transition'].std():.4f}")
-    print(f"  hIAA_1:     {df['p2_hIAA_1'].mean():.4f} ± {df['p2_hIAA_1'].std():.4f}")
-    print(f"  hIAA_2:     {df['p3_hIAA_2'].mean():.4f} ± {df['p3_hIAA_2'].std():.4f}")
-    print(f"  kIAA:       {df['p4_kIAA'].mean():.4f} ± {df['p4_kIAA'].std():.4f}")
-    
-    return df
+    elapsed = time.time() - total_start
+    print(f"\nTotal runtime: {elapsed / 3600:.2f} h")
+    print("Done. Run bootstrap_plots.py to build the histograms and prediction envelopes.")
 
 
 if __name__ == "__main__":

@@ -1,112 +1,283 @@
 """
-Calibration model for fermentation dynamics.
-
-This module encapsulates the model equations, simulation, and optimization logic
-to enable parallel bootstrap calibration.
+model and calibration utilities.
+This file contains only the model, data-loading helpers, simulation, cost function,
+and parameter calibration routine.
 """
 
 from __future__ import annotations
 
+import pickle
 from dataclasses import dataclass
-from typing import Any
+from typing import Iterable, Sequence
+
 import numpy as np
 import scipy.integrate as scint
+from scipy import interpolate  # noqa: F401 - used by data.py via execfile(..., globals())
 from scipy.optimize import minimize
-import pickle
+from numpy import genfromtxt
+from past.builtins import execfile
 
 
 @dataclass
 class CalibrationConfig:
-    """Configuration for calibration."""
-    path_data: str
-    param_file: str
+    path_data: str = "./donnees"
+    param_file: str = "./param_CCM_model.pickle"
     method_name: str = "Nelder-Mead"
     random_seed: int = 42
-    param0: tuple = None
-    xatol: float = 1e-4
+    tempref: float = 23.0
+    t0: float = 0.0
+    S0_init: float = 200.0
+    poidsintegral: float = 1.0
+    poidsfinal: float = 0.0
+    bounds: tuple = ((0, 400), (0, 5), (0, 400), (0, 400), (18, 50))
+    param0: tuple = (50, 0.45, 50, 150, 30)
+    xatol: float = 1e-2
     maxiter: int = 5000
     maxfev: int = 5000
 
 
-# Global state (initialized once)
-_config: CalibrationConfig = None
-_param_ini: list = []
-_param_ini_val: list = []
-_paramval: dict = {}
-_no_calib: list = []
-_no_calib_to_idx: dict = {}  # Mapping from experiment number to array index
-_infoset: np.ndarray = None
-_tempref: float = 23
-_S0_init: float = 200
-_nbcurve: int = 0
+config = CalibrationConfig()
+Infoset = None
+ind0 = None
 
-# Data arrays
-_datatime: list = []
-_datatimepop: list = []
-_s0: list = []
-_tf: list = []
-_tadd: list = []
-_temp: list = []
-_n0: list = []
-_datatime_iaa: list = []
-_data_iaa: list = []
-_datatime_iaa_aug: list = []
-_data_iaa_aug: list = []
-_datatime_n: list = []
-_data_n: list = []
-_datatemperature: list = []
+# 
+path_data = config.path_data
+t0 = config.t0
+tempref = config.tempref
+S0_init = config.S0_init
+Smax = config.S0_init * 1.1
+Sfin = 5
+poidsintegral = config.poidsintegral
+poidsfinal = config.poidsfinal
 
-# Parameters to identify
-_param_aidentif: list = ["transition", "coeff_hIAA", "coeff_kIAA"]
-_nbcoeff_transi: int = 1
-_nbcoeff_hiaa: int = 1
-_nbcoeff_kiaa: int = 3
+paramval = None
+param_ini = None
+param_ini_val = None
+paramAidentif = ["transition", "coeff_hIAA", "coeff_kIAA"]
+nbcoeff_transi = 1
+nbcoeff_hIAA = 1
+nbcoeff_kIAA = 3
 
-# Weights for cost function
-_poids_integral: float = 1
-_poids_final: float = 0
+no = None
+ind = None
+N0 = None
+timing = None
+Nadd = None
+Temp = None
+type_CO2 = None
+type_pop = None
+type_N = None
+type_aromes = None
+nbcurve = None
+
+
+S0 = None
+tfin = None
+tf = None
+tadd = None
+Datatime = None
+DataTemperature = None
+DatatimeIAA = None
+DataIAA = None
+DatatimeIAA_aug = None
+DataIAA_aug = None
+
+_bootstrap_mode = False
+
+
+def initialize(cfg: CalibrationConfig | None = None) -> None:
+    """Load Info_dataset and fixed model parameters."""
+    global config, Infoset, ind0
+    global path_data, t0, tempref, S0_init, Smax, poidsintegral, poidsfinal
+
+    if cfg is not None:
+        config = cfg
+
+    path_data = config.path_data
+    t0 = config.t0
+    tempref = config.tempref
+    S0_init = config.S0_init
+    Smax = config.S0_init * 1.1
+    poidsintegral = config.poidsintegral
+    poidsfinal = config.poidsfinal
+
+    Infoset = np.loadtxt(config.path_data + "/Info_dataset.txt")
+    ind0 = Infoset[:, 0].astype(int).tolist()
+
+    _load_fixed_model_parameters()
+
+
+def _load_fixed_model_parameters() -> None:
+    """Load fixed CCM parameters and define the aroma parameters to identify."""
+    global paramval, param_ini, param_ini_val
+
+    with open(config.param_file, "rb") as file:
+        paramval_step5 = pickle.load(file)
+
+    paramval = {}
+    paramval["B0"] = paramval_step5["B0"] * 1e9
+
+    # hB
+    paramval["coeff_hB"] = paramval_step5["coeff_hS"].copy()
+    paramval["coeff_hB"][0] = paramval["coeff_hB"][0] * 1e11
+
+    kB24 = (
+        paramval_step5["coeffb_kB"]
+        * (24 - paramval_step5["coeffTmin_kB"])
+        * (1 - np.exp(paramval_step5["coeffc_kB"] * (24 - paramval_step5["coeffTmax_kB"])))
+    ) ** 2
+    if 24 < paramval_step5["coeffTmin_kB"] or 24 > paramval_step5["coeffTmax_kB"]:
+        kB24 = 0
+
+    paramval["coeff_hB"][0] = paramval["coeff_hB"][0] * kB24
+
+    # kB
+    paramval["coeffb_kB"] = paramval_step5["coeffb_kB"] / np.sqrt(kB24)
+    paramval["coeffTmin_kB"] = paramval_step5["coeffTmin_kB"]
+    paramval["coeffc_kB"] = paramval_step5["coeffc_kB"]
+    paramval["coeffTmax_kB"] = paramval_step5["coeffTmax_kB"]
+
+    # hNtr
+    paramval["coeff_hNtr"] = paramval_step5["coeff_kS"][1]
+
+    # MuN
+    paramval["Kn"] = paramval_step5["Kn"]
+    paramval["KNI"] = paramval_step5["KNI"]
+    paramval["alphaN"] = paramval_step5["alphaN"]
+    paramval["Kn0"] = paramval_step5["k3"] * 1e-12
+
+    kN24 = (
+        paramval_step5["coeff1_kTN"]
+        + paramval_step5["coeff2_kTN"] * 24
+        + paramval_step5["coeff3_kTN"] * 24**2
+    )
+    paramval["Kn0"] = paramval["Kn0"] * kN24
+
+    # kN
+    paramval["coeff1_kTN"] = paramval_step5["coeff1_kTN"] / kN24
+    paramval["coeff2_kTN"] = paramval_step5["coeff2_kTN"] / kN24
+    paramval["coeff3_kTN"] = paramval_step5["coeff3_kTN"] / kN24
+
+    # kCO2
+    kCO2func24 = paramval_step5["coeff1_kCO2"] + paramval_step5["coeff2_kCO2"] * 24
+    paramval["coeff1_kCO2"] = paramval_step5["coeff1_kCO2"] / kCO2func24
+    paramval["coeff2_kCO2"] = paramval_step5["coeff2_kCO2"] / kCO2func24
+
+    # kNtr
+    kNtrfunc24 = paramval_step5["coeff1_kNtr"] + paramval_step5["coeff2_kNtr"] * 24
+    paramval["coeff1_kNtr"] = paramval_step5["coeff1_kNtr"] / kNtrfunc24
+    paramval["coeff2_kNtr"] = paramval_step5["coeff2_kNtr"] / kNtrfunc24
+
+    # nuS
+    paramval["coeff_nuS"] = paramval_step5["coeff_nuS"].copy()
+    paramval["coeff_nuS"][0] = (
+        paramval["coeff_nuS"][0]
+        * paramval_step5["coeff_kS"][0]
+        * 1e11
+        * kNtrfunc24
+        * kCO2func24
+    )
+
+    # Aroma-related parameters to estimate
+    paramval["transition"] = 0
+    paramval["coeff_hIAA"] = 0
+    paramval["eta"] = 1
+    paramval["V"] = 1
+    paramval["coeff_kIAA"] = [0]
+
+    param_ini = [
+        "B0", "coeff_hB", "coeffb_kB", "coeffTmin_kB", "coeffc_kB", "coeffTmax_kB",
+        "coeff_hNtr", "Kn", "KNI", "alphaN", "Kn0", "coeff1_kTN", "coeff2_kTN",
+        "coeff3_kTN", "coeff1_kCO2", "coeff2_kCO2", "coeff1_kNtr", "coeff2_kNtr",
+        "coeff_nuS", "coeff_hIAA", "transition", "eta", "V", "coeff_kIAA", "eta",
+    ]
+    param_ini_val = [paramval[p] for p in param_ini]
+
+
+def load_experiment_set(experiment_numbers: Sequence[int]) -> None:
+    """Load the active experiment set and corresponding experimental data."""
+    global no, ind, N0, timing, Nadd, Temp
+    global type_CO2, type_pop, type_N, type_aromes, nbcurve
+
+    if Infoset is None or ind0 is None:
+        initialize()
+
+    no = list(map(int, experiment_numbers))
+    ind = [ind0.index(n) for n in no]
+
+    N0 = Infoset[ind, 1] / 1000
+    timing = Infoset[ind, 2]
+    Nadd = Infoset[ind, 3] / 1000
+    Temp = Infoset[ind, 4]
+    type_CO2 = Infoset[ind, 5]
+    type_pop = Infoset[ind, 6]
+    type_N = Infoset[ind, 7]
+    type_aromes = Infoset[ind, 8]
+    nbcurve = len(ind)
+
+    execfile("data.py", globals())
+    _fix_iaa_aug(type_aromes, nbcurve)
+
+
+def _fix_iaa_aug(type_aromes_arr, ncurve: int) -> None:
+    """
+    Rebuild DatatimeIAA_aug / DataIAA_aug with one entry per experiment.
+    data.py only appends entries for type_aromes == 1; this helper restores
+    indexing by experiment position.
+    """
+    global DatatimeIAA_aug, DataIAA_aug
+
+    t_orig = list(DatatimeIAA_aug)
+    y_orig = list(DataIAA_aug)
+    DatatimeIAA_aug = [None] * ncurve
+    DataIAA_aug = [None] * ncurve
+
+    aroma_idx = 0
+    for k in range(ncurve):
+        if type_aromes_arr[k] == 1:
+            DatatimeIAA_aug[k] = t_orig[aroma_idx]
+            DataIAA_aug[k] = y_orig[aroma_idx]
+            aroma_idx += 1
 
 
 def FunctionSomme(S, coeff_kS, forme):
-    """Apply various functional forms to concentration-dependent parameters."""
     o = 0
     if forme == "poly":
         for k in range(np.size(coeff_kS)):
             o += (S**k) * coeff_kS[k]
-    elif forme == "Hill":
+    if forme == "Hill":
         o = coeff_kS[0] * S**coeff_kS[2] / (coeff_kS[1]**coeff_kS[2] + S**coeff_kS[2])
-    elif forme == "Michaelis-menten":
+    if forme == "Michaelis-menten":
         o = S / (coeff_kS[0] + S)
-    elif forme == "anti Michaelis-menten":
+    if forme == "anti Michaelis-menten":
         o = coeff_kS[0] / (coeff_kS[0] + S)
-    elif forme == "bosse":
+    if forme == "bosse":
         z = (S - coeff_kS[1]) / coeff_kS[2]
         o = coeff_kS[0] / (1 + z**2)
-    elif forme == "exp":
+    if forme == "exp":
         o = coeff_kS[0] * np.exp(-coeff_kS[1] * S)
-    elif forme == "saturation":
-        o = coeff_kS[0]**coeff_kS[1] / (coeff_kS[0]**coeff_kS[1] + S**coeff_kS[1])
-    elif forme == "anti-Hill":
-        o = coeff_kS[0] * coeff_kS[1]**coeff_kS[2] / (coeff_kS[1]**coeff_kS[2] + S**coeff_kS[2])
-    elif forme == "bosse exp":
+    if forme == "saturation":
+        o = coeff_kS[0] ** coeff_kS[1] / (coeff_kS[0] ** coeff_kS[1] + S ** coeff_kS[1])
+    if forme == "anti-Hill":
+        o = coeff_kS[0] * coeff_kS[1] ** coeff_kS[2] / (coeff_kS[1] ** coeff_kS[2] + S ** coeff_kS[2])
+    if forme == "bosse exp":
         o = coeff_kS[0] * S * np.exp(-S / coeff_kS[1])
-    elif forme == "Hill3":
+    if forme == "Hill3":
         o = coeff_kS[0] * S**3 / (0.2**3 + S**3)
     return o
 
 
 def FunctionTemp(T, tempref, coeff_kT, forme):
-    """Apply temperature-dependent functions."""
     o = 0
     if forme == "poly":
         o += 1
         for k in range(np.size(coeff_kT)):
-            o += ((T - tempref)**(k + 1)) * coeff_kT[k]
-    elif forme == "bosse exp":
+            o += ((T - tempref) ** (k + 1)) * coeff_kT[k]
+    if forme == "bosse exp":
         o = T / tempref * np.exp(-(T - tempref) * coeff_kT[0])
-    elif forme == "Arrhenius":
+    if forme == "Arrhenius":
         o = np.exp(-coeff_kT[0] * ((1 / T) - (1 / tempref)))
-    elif forme == "Sharpe-Schoolfield":
+    if forme == "Sharpe-Schoolfield":
         s = 1 + np.exp(-coeff_kT[1] * (1 / tempref - 1 / coeff_kT[2]))
         o = (
             s
@@ -116,229 +287,103 @@ def FunctionTemp(T, tempref, coeff_kT, forme):
     return o
 
 
-def fermenter(x, t, S0, paramval1, tf, tadd, Naj, Tempval, Datat, Datay):
-    """Model equations (ODE system) for fermentation dynamics."""
-    N = x[0]  # Nitrogen
-    B = x[1]  # Biomass
-    Ntr = x[2]  # Ntr
-    CO2 = x[3]  # CO2
-    D = x[4]  # ACoA
-    Enz = x[5]  # Enzyme
-    IAA = x[6]  # IAA
+def fermenter(x, t, S0_value, paramval1, tf_value, tadd_value, Naj, Tempval, Datat, Datay):
+    N, B, Ntr, CO2, D, Enz, IAA = x
 
-    if Tempval == 0:  # anisothermal
+    if Tempval == 0:
         Tval = np.interp(t, Datat, Datay)
-    else:  # isothermal
+    else:
         Tval = Tempval
 
-    S = max(S0 - 2.17 * CO2, 0)  # conversion CO2 to sugar
+    S = max(S0_value - 2.17 * CO2, 0)
     if D < 0:
         D = 0
 
-    # CCM Temperature functions
     kB = (
         paramval1["coeffb_kB"]
         * (Tval - paramval1["coeffTmin_kB"])
         * (1 - np.exp(paramval1["coeffc_kB"] * (Tval - paramval1["coeffTmax_kB"])))
     ) ** 2
-    kTN = (
-        paramval1["coeff1_kTN"]
-        + paramval1["coeff2_kTN"] * Tval
-        + paramval1["coeff3_kTN"] * Tval**2
-    )
+    kTN = paramval1["coeff1_kTN"] + paramval1["coeff2_kTN"] * Tval + paramval1["coeff3_kTN"] * Tval**2
     kNtr = paramval1["coeff1_kNtr"] + paramval1["coeff2_kNtr"] * Tval
     kCO2 = paramval1["coeff1_kCO2"] + paramval1["coeff2_kCO2"] * Tval
 
-    # expression of f(S), the fraction of nitrogen used for growth
     coeffhB = paramval1["coeff_hB"]
     hB = coeffhB[0] * S / (coeffhB[1] + S)
-
-    coeffhNtr = paramval1["coeff_hNtr"]
-    hNtr = np.exp(-coeffhNtr * S)
+    hNtr = np.exp(-paramval1["coeff_hNtr"] * S)
 
     coeffnus = paramval1["coeff_nuS"]
-    nuS = coeffnus[0] * S / (S + coeffnus[1] + coeffnus[2] * S * (CO2**coeffnus[3]))
+    nuS = coeffnus[0] * S / (S + coeffnus[1] + coeffnus[2] * S * (CO2 ** coeffnus[3]))
 
-    # nitrogen consumption rate
     MuN = (paramval1["Kn0"] * N) / (
         N + paramval1["Kn"] + paramval1["KNI"] * N * abs(CO2) ** paramval1["alphaN"]
     )
 
-    # temperature dependent functions
-    kIAA = FunctionTemp(Tval, _tempref, paramval1["coeff_kIAA"], "Sharpe-Schoolfield")
-
-    # Enzyme and aroma kinetics
+    kIAA = FunctionTemp(Tval, config.tempref, paramval1["coeff_kIAA"], "Sharpe-Schoolfield")
     transi = FunctionSomme(S, paramval1["transition"], "anti Michaelis-menten")
     MM = Enz * FunctionSomme(D, paramval1["coeff_hIAA"], "Hill3")
 
-    # initialization of the derivative vector
     dx = np.zeros(7)
-
-    # Equation of the nitrogen concentration
-    dx0 = -kTN * B * MuN
-
-    # Equation of the biomass concentration
-    dx1 = -dx0 * hB * kB
-
-    # Equation of Ntr
-    dx2 = -dx0 * hNtr * kNtr
-
-    # Equation of CO2
-    dx3 = kCO2 * nuS * Ntr
-
-    # ACoA equation
-    dx4 = transi * dx3 - MM * kIAA - D
-
-    # Equation of the enzyme concentration
-    dx5 = (-dx0) * transi
-
-    # Equation of the IAA concentration
-    dx6 = MM * kIAA
-
-    dx[0] = dx0
-    dx[1] = dx1
-    dx[2] = dx2
-    dx[3] = dx3
-    dx[4] = dx4
-    dx[5] = dx5
-    dx[6] = dx6
-
+    dx[0] = -kTN * B * MuN
+    dx[1] = -dx[0] * hB * kB
+    dx[2] = -dx[0] * hNtr * kNtr
+    dx[3] = kCO2 * nuS * Ntr
+    dx[4] = transi * dx[3] - MM * kIAA - D
+    dx[5] = (-dx[0]) * transi
+    dx[6] = MM * kIAA
     return dx
 
 
-def fonctiong(i, y, t, Data_t, Data):
-    """Distance between simulated (y) and real (Data) at point t_i."""
-    f = np.interp(Data_t[i], t, y)
-    return (Data[i] - f) ** 2
+def build_parameter_dict(param_opt: Sequence[float]) -> dict:
+    """Insert optimized aroma parameters into the fixed parameter dictionary."""
+    paramval1 = {param_ini[k]: param_ini_val[k] for k in range(len(param_ini))}
 
-
-def fonctionh(y, t, tf, Data_t, Data):
-    """Cost function for minimization."""
-    Somme = 0
-    Somme_den = 0
-    for i in range(len(Data) - 1):
-        if Data_t[i + 1] <= tf:
-            Delta = Data_t[i + 1] - Data_t[i]
-            Trapeze = Delta * 0.5 * (
-                fonctiong(i + 1, y, t, Data_t, Data) + fonctiong(i, y, t, Data_t, Data)
-            )
-            Somme += Trapeze
-            Trapeze = Delta * 0.5 * ((Data[i + 1]) ** 2 + (Data[i]) ** 2)
-            Somme_den += Trapeze
-    if tf == 0:
-        res = 0
-    else:
-        res = (Somme / Somme_den) * (1 / tf)
-    return res
-
-
-def simul(param_opt, selected_exps=None):
-    """
-    Simulate the model with given parameters.
-    
-    Args:
-        param_opt: Optimized parameters
-        selected_exps: List of experiment indices to use (for bootstrap sampling)
-    
-    Returns:
-        Tuple of (simut, simuy, paramval1)
-    """
-    if selected_exps is None:
-        selected_exps = range(_nbcurve)
-
-    # initialization of the parameters
-    paramval1 = {}
-    for k in range(len(_param_ini)):
-        paramval1[_param_ini[k]] = _param_ini_val[k]
-
-    # loop on the optimized parameters values
     nn = 0
-    for k in range(len(_param_aidentif)):
-        if _param_aidentif[k] == "coeff_kIAA":
-            paramval1[_param_aidentif[k]] = np.hstack(
-                [param_opt[nn : nn + _nbcoeff_kiaa]]
-            )
-            nn += _nbcoeff_kiaa
-        elif _param_aidentif[k] == "transition":
-            paramval1[_param_aidentif[k]] = np.hstack(
-                [param_opt[nn : nn + _nbcoeff_transi]]
-            )
-            nn += _nbcoeff_transi
-        elif _param_aidentif[k] == "coeff_hIAA":
-            paramval1[_param_aidentif[k]] = np.hstack(
-                [param_opt[nn : nn + _nbcoeff_hiaa]]
-            )
-            nn += _nbcoeff_hiaa
+    for pname in paramAidentif:
+        if pname == "transition":
+            paramval1[pname] = np.hstack([param_opt[nn: nn + nbcoeff_transi]])
+            nn += nbcoeff_transi
+        elif pname == "coeff_hIAA":
+            paramval1[pname] = np.hstack([param_opt[nn: nn + nbcoeff_hIAA]])
+            nn += nbcoeff_hIAA
+        elif pname == "coeff_kIAA":
+            paramval1[pname] = np.hstack([param_opt[nn: nn + nbcoeff_kIAA]])
+            nn += nbcoeff_kIAA
+    return paramval1
 
-    # simulation of the model
+
+def simulate(param_opt: Sequence[float]):
+    """Simulate the model for the currently active experiment set."""
+    paramval1 = build_parameter_dict(param_opt)
+
     simut = []
     simuy = []
 
-    for idx in selected_exps:
-        # Map experiment number to array index
-        k = _no_calib_to_idx[idx]
-        sucre0 = _s0[k]
-        x0 = np.array([_n0[k], 1e9, 0, 0, 0, 0, 0])
+    for k in np.arange(len(ind)):
+        sucre0 = S0[k]
+        x0 = np.array([N0[k], 1e9, 0, 0, 0, 0, 0])
 
-        if (_tadd[k] < _tf[k]) and (_tadd[k] > 0):  # nitrogen addition
-            # Simulation 1: before nitrogen addition
-            t1 = np.arange(0, _tadd[k], 0.01)
+        if tadd[k] < tf[k] and tadd[k] > 0:
+            t1 = np.arange(config.t0, tadd[k], 0.01)
             y1 = scint.odeint(
-                fermenter,
-                x0,
-                t1,
-                args=(
-                    sucre0,
-                    paramval1,
-                    _tf[k],
-                    _tadd[k],
-                    0,
-                    _temp[k],
-                    _datatime[k],
-                    _datatemperature[k],
-                ),
+                fermenter, x0, t1,
+                args=(sucre0, paramval1, tf[k], tadd[k], Nadd[k], Temp[k], Datatime[k], DataTemperature[k]),
             )
-
-            # Simulation 2: after nitrogen addition
             x0 = np.copy(y1[-1, :])
-            x0[0] = x0[0] + 0  # Nadd value
+            x0[0] += Nadd[k]
 
-            t2 = np.arange(_tadd[k], _tf[k] + 105, 0.01)
+            t2 = np.arange(tadd[k], tf[k] + 105, 0.01)
             y2 = scint.odeint(
-                fermenter,
-                x0,
-                t2,
-                args=(
-                    sucre0,
-                    paramval1,
-                    _tf[k],
-                    _tadd[k],
-                    0,
-                    _temp[k],
-                    _datatime[k],
-                    _datatemperature[k],
-                ),
+                fermenter, x0, t2,
+                args=(sucre0, paramval1, tf[k], tadd[k], Nadd[k], Temp[k], Datatime[k], DataTemperature[k]),
             )
-
-            # concatenation
             t = np.hstack([t1, t2])
             y = np.vstack([y1, y2])
-        else:  # no nitrogen addition
-            t = np.arange(0, _tf[k] + 105, 0.01)
+        else:
+            t = np.arange(config.t0, tf[k] + 105, 0.01)
             y = scint.odeint(
-                fermenter,
-                x0,
-                t,
-                args=(
-                    sucre0,
-                    paramval1,
-                    _tf[k],
-                    _tadd[k],
-                    0,
-                    _temp[k],
-                    _datatime[k],
-                    _datatemperature[k],
-                ),
+                fermenter, x0, t,
+                args=(sucre0, paramval1, tf[k], tadd[k], Nadd[k], Temp[k], Datatime[k], DataTemperature[k]),
             )
 
         simut.append(t)
@@ -347,259 +392,70 @@ def simul(param_opt, selected_exps=None):
     return simut, simuy, paramval1
 
 
-def cmin(param, selected_exps=None):
-    """Cost function to minimize."""
-    if selected_exps is None:
-        selected_exps = range(_nbcurve)
+def point_error(i, y, t, data_t, data):
+    f = np.interp(data_t[i], t, y)
+    return (data[i] - f) ** 2
 
-    simut, simuy, paramval1 = simul(param, selected_exps)
 
-    # Computation of the value of the cost-function
+def trajectory_error(y, t, tf_value, data_t, data):
+    Somme = 0
+    Somme_den = 0
+    for i in range(len(data) - 1):
+        if data_t[i + 1] <= tf_value:
+            delta = data_t[i + 1] - data_t[i]
+            Somme += delta * 0.5 * (
+                point_error(i + 1, y, t, data_t, data) + point_error(i, y, t, data_t, data)
+            )
+            Somme_den += delta * 0.5 * (data[i + 1] ** 2 + data[i] ** 2)
+    if tf_value == 0 or Somme_den == 0:
+        return 0
+    return (Somme / Somme_den) * (1 / tf_value)
+
+
+def cost_function(param: Sequence[float]) -> float:
+    simut, simuy, _ = simulate(param)
     c = 0
-
-    exp_idx = 0
-    for orig_idx in selected_exps:
-        k = _no_calib_to_idx[orig_idx]  # Map experiment number to array index
-        tt = simut[exp_idx]
-        vv = simuy[exp_idx][:, -1]
-
-        # Assuming type_aromes[k] == 1 (continuous measurement)
-        c += fonctionh(vv, tt, _tf[k], _datatime_iaa[k], _data_iaa[k]) * _poids_integral
-        c += (
-            fonctiong(-1, vv, tt, _datatime_iaa_aug[k], _data_iaa_aug[k])
-            * _poids_final
-        )
-
-        exp_idx += 1
-
-    return c
+    for k in np.arange(nbcurve):
+        if type_aromes[k] == 1:
+            tt = simut[k]
+            vv = simuy[k][:, -1]
+            c += trajectory_error(vv, tt, tf[k], DatatimeIAA[k], DataIAA[k]) * config.poidsintegral
+            c += point_error(-1, vv, tt, DatatimeIAA_aug[k], DataIAA_aug[k]) * config.poidsfinal
+    return float(c)
 
 
-def initialize(config: CalibrationConfig):
-    """
-    Initialize the calibration model with configuration and data.
-    
-    Args:
-        config: CalibrationConfig object with paths and settings
-    """
-    global _config, _param_ini, _param_ini_val, _paramval, _no_calib, _infoset
-    global _datatime, _s0, _tf, _tadd, _temp, _n0, _datatime_iaa, _data_iaa
-    global _datatime_iaa_aug, _data_iaa_aug, _nbcurve, _datatemperature
+def calibrate(
+    experiment_numbers: Sequence[int],
+    param0: Sequence[float] | None = None,
+    bootstrap_mode: bool = False,
+):
+    """Load a set of experiments and optimize the aroma parameters."""
+    global _bootstrap_mode
+    _bootstrap_mode = bootstrap_mode
 
-    _config = config
-
-    # Load model parameters from pickle file
-    with open(config.param_file, "rb") as f:
-        paramval_step5 = pickle.load(f)
-
-    _paramval["B0"] = paramval_step5["B0"] * 1e9
-
-    # hB
-    _paramval["coeff_hB"] = paramval_step5["coeff_kS"].copy()
-    _paramval["coeff_hB"][0] = _paramval["coeff_hB"][0] * 1e11
-
-    kB24 = (
-        paramval_step5["coeffb_kB"]
-        * (24 - paramval_step5["coeffTmin_kB"])
-        * (1 - np.exp(paramval_step5["coeffc_kB"] * (24 - paramval_step5["coeffTmax_kB"])))
-    ) ** 2
-    if 24 < paramval_step5["coeffTmin_kB"]:
-        kB24 = 0
-    if 24 > paramval_step5["coeffTmax_kB"]:
-        kB24 = 0
-    _paramval["coeff_hB"][0] = _paramval["coeff_hB"][0] * kB24
-
-    # kB
-    _paramval["coeffb_kB"] = paramval_step5["coeffb_kB"]
-    _paramval["coeffTmin_kB"] = paramval_step5["coeffTmin_kB"]
-    _paramval["coeffc_kB"] = paramval_step5["coeffc_kB"]
-    _paramval["coeffTmax_kB"] = paramval_step5["coeffTmax_kB"]
-    _paramval["coeffb_kB"] = _paramval["coeffb_kB"] / np.sqrt(kB24)
-
-    # hNtr
-    _paramval["coeff_hNtr"] = paramval_step5["coeff_kS"][1]
-
-    # MuN
-    _paramval["Kn"] = paramval_step5["Kn"]
-    _paramval["KNI"] = paramval_step5["KNI"]
-    _paramval["alphaN"] = paramval_step5["alphaN"]
-    _paramval["Kn0"] = paramval_step5["k3"] * 1e-12
-
-    kN24 = (
-        paramval_step5["coeff1_kTN"]
-        + paramval_step5["coeff2_kTN"] * 24
-        + paramval_step5["coeff3_kTN"] * 24**2
-    )
-    _paramval["Kn0"] = _paramval["Kn0"] * kN24
-
-    # kN
-    _paramval["coeff1_kTN"] = paramval_step5["coeff1_kTN"] / kN24
-    _paramval["coeff2_kTN"] = paramval_step5["coeff2_kTN"] / kN24
-    _paramval["coeff3_kTN"] = paramval_step5["coeff3_kTN"] / kN24
-
-    # kCO2
-    kCO2func24 = paramval_step5["coeff1_kCO2"] + paramval_step5["coeff2_kCO2"] * 24
-    _paramval["coeff1_kCO2"] = paramval_step5["coeff1_kCO2"] / kCO2func24
-    _paramval["coeff2_kCO2"] = paramval_step5["coeff2_kCO2"] / kCO2func24
-
-    # kNtr
-    kNtrfunc24 = (
-        paramval_step5["coeff1_kNtr"] + paramval_step5["coeff2_kNtr"] * 24
-    )
-    _paramval["coeff1_kNtr"] = paramval_step5["coeff1_kNtr"] / kNtrfunc24
-    _paramval["coeff2_kNtr"] = paramval_step5["coeff2_kNtr"] / kNtrfunc24
-
-    # nuS
-    _paramval["coeff_nuS"] = paramval_step5["coeff_nuS"].copy()
-    _paramval["coeff_nuS"][0] = (
-        _paramval["coeff_nuS"][0]
-        * paramval_step5["coeff_kS"][0]
-        * 1e11
-        * kNtrfunc24
-        * kCO2func24
-    )
-
-    # hP
-    _paramval["transition"] = 0
-    _paramval["coeff_hIAA"] = 0
-    _paramval["eta"] = 1
-    _paramval["V"] = 1
-    _paramval["coeff_kIAA"] = [0]
-
-    # Setup parameter lists
-    param_names = [
-        "B0", "coeff_hB", "coeffb_kB", "coeffTmin_kB", "coeffc_kB",
-        "coeffTmax_kB", "coeff_hNtr", "Kn", "KNI", "alphaN", "Kn0",
-        "coeff1_kTN", "coeff2_kTN", "coeff3_kTN", "coeff1_kCO2",
-        "coeff2_kCO2", "coeff1_kNtr", "coeff2_kNtr", "coeff_nuS",
-        "coeff_hIAA", "transition", "eta", "V", "coeff_kIAA", "eta"
-    ]
-    _param_ini.clear()
-    _param_ini_val.clear()
-    for name in param_names:
-        _param_ini.append(name)
-        _param_ini_val.append(_paramval[name])
-
-    # Load dataset info
-    infoset_data = np.loadtxt(f"{config.path_data}/Info_dataset.txt")
-    _infoset = infoset_data
-    
-    # Set calibration experiments
-    _no_calib.clear()
-    _no_calib.extend([1, 2, 3, 4, 6, 7, 9, 10, 11])
-
-    # Load data from data.py-like initialization
-    _load_calibration_data(config.path_data)
-
-
-def _load_calibration_data(path_data):
-    """Load all experimental data from files."""
-    global _datatime, _s0, _tf, _tadd, _temp, _n0, _datatime_iaa, _data_iaa
-    global _datatime_iaa_aug, _data_iaa_aug, _nbcurve, _datatemperature, _no_calib, _no_calib_to_idx
-
-    if not _no_calib:
-        _no_calib.clear()
-        _no_calib.extend([1, 2, 3, 4, 6, 7, 9, 10, 11])
-
-    # Create mapping from experiment number to array index
-    _no_calib_to_idx.clear()
-    for idx, exp_num in enumerate(_no_calib):
-        _no_calib_to_idx[exp_num] = idx
-
-    _datatime.clear()
-    _s0.clear()
-    _tf.clear()
-    _tadd.clear()
-    _temp.clear()
-    _n0.clear()
-    _datatime_iaa.clear()
-    _data_iaa.clear()
-    _datatime_iaa_aug.clear()
-    _data_iaa_aug.clear()
-    _datatemperature.clear()
-
-    # Load info dataset
-    infoset = np.loadtxt(f"{path_data}/Info_dataset.txt")
-    ind0 = infoset[:, 0].astype(int).tolist()
-
-    # Map experiment numbers to indices
-    ind = []
-    for k in range(len(_no_calib)):
-        indi = ind0.index(_no_calib[k])
-        ind.append(indi)
-
-    # Get experiment info
-    _n0.extend(infoset[ind, 1] / 1000)
-    _tadd.extend(infoset[ind, 2])
-    _temp.extend(infoset[ind, 4])
-
-    # Load experiment data files
-    for k in range(len(_no_calib)):
-        exp_num = _no_calib[k]
-
-        # CO2 data
-        co2_data = np.loadtxt(f"{path_data}/CO2_{exp_num}.txt")
-        _datatime.append(co2_data[:, 0])
-        _datatemperature.append(co2_data[:, 3] if co2_data.shape[1] > 3 else None)
-
-        # Estimate initial sugar
-        co2_conc = np.maximum(co2_data[:, 1], 0)
-        s0_temp = 2.17 * max(co2_conc)
-        vcco2_final = co2_data[-1, 2] if co2_data.shape[1] > 2 else 0
-        if vcco2_final > 0.04:
-            s0_temp = _S0_init
-        _s0.append(s0_temp)
-        _tf.append(_datatime[-1][-1])
-
-        # IAA data (if exists)
-        try:
-            iaa_data = np.loadtxt(f"{path_data}/Aromes_{exp_num}.txt")
-            _datatime_iaa.append(iaa_data[:, 0])
-            _data_iaa.append(iaa_data[:, 1])
-            # For augmented data, assume same as regular for now
-            _datatime_iaa_aug.append(iaa_data[:, 0])
-            _data_iaa_aug.append(iaa_data[:, 1])
-        except:
-            _datatime_iaa.append(np.array([]))
-            _data_iaa.append(np.array([]))
-            _datatime_iaa_aug.append(np.array([]))
-            _data_iaa_aug.append(np.array([]))
-
-    _nbcurve = len(_no_calib)
-
-
-def calibrate(sample_indices, param0=None, bootstrap_mode=False):
-    """
-    Calibrate the model on a given sample of experiments.
-    
-    Args:
-        sample_indices: List of experiment indices to use
-        param0: Initial parameter values (tuple)
-        bootstrap_mode: If True, suppress some output
-    
-    Returns:
-        Optimization result object
-    """
     if param0 is None:
-        param0 = _config.param0 if _config else [50, 0.45, 50, 150, 30]
+        param0 = config.param0
 
-    # Optimize
+    load_experiment_set(experiment_numbers)
     result = minimize(
-        lambda p: cmin(p, sample_indices),
+        cost_function,
         param0,
-        bounds=[(0, 400), (0, 5), (0, 400), (0, 400), (18, 50)],
-        method=_config.method_name if _config else "Nelder-Mead",
-        options={"xatol": _config.xatol if _config else 1e-4,
-                 "maxiter": _config.maxiter if _config else 5000,
-                 "maxfev": _config.maxfev if _config else 5000},
+        bounds=config.bounds,
+        method=config.method_name,
+        options={"xatol": config.xatol, "maxiter": config.maxiter, "maxfev": config.maxfev},
     )
-
-    if not bootstrap_mode:
-        print(f"Optimization result: {result}")
-
     return result
 
 
-def get_paramval():
-    """Get the current parameter values dictionary."""
-    return _paramval.copy()
+def get_active_aroma_indices() -> list[int]:
+    return [k for k in range(len(ind)) if type_aromes[k] == 1]
+
+
+def parameter_vector_from_row(row) -> np.ndarray:
+    return np.array([
+        row["p1_transition"],
+        row["p2_hIAA"],
+        row["p3_kIAA_1"],
+        row["p4_kIAA_2"],
+        row["p5_kIAA_3"],
+    ])
