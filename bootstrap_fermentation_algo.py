@@ -170,12 +170,12 @@ def main() -> None:
     df_boot.to_csv("bootstrap_results.csv", index=False)
     print("Saved: bootstrap_results.csv")
 
-    print("\nBootstrap summary:")
-    print(df_boot[["cost_calib", "p1_transition", "p2_hIAA", "p3_kIAA_1", "p4_kIAA_2", "p5_kIAA_3", "elapsed_s"]].describe())
+    # print("\nBootstrap summary:")
+    # print(df_boot[["cost_calib", "p1_transition", "p2_hIAA", "p3_kIAA_1", "p4_kIAA_2", "p5_kIAA_3", "elapsed_s"]].describe())
 
     elapsed = time.time() - total_start
-    print(f"\nTotal runtime: {elapsed / 3600:.2f} h")
-    print("Done. Run bootstrap_plots.py to build the histograms and prediction envelopes.")
+    # print(f"\nTotal runtime: {elapsed / 3600:.2f} h")
+    # print("Done. Run bootstrap_plots.py to build the histograms and prediction envelopes.")
 
 
 if __name__ == "__main__":

@@ -396,7 +396,7 @@ def point_error(i, y, t, data_t, data):
     f = np.interp(data_t[i], t, y)
     return (data[i] - f) ** 2
 
-
+# error function for the calibration of the model
 def trajectory_error(y, t, tf_value, data_t, data):
     Somme = 0
     Somme_den = 0
