@@ -262,11 +262,6 @@ def ExprE(S, S0):
         a = 0.464*(S0 - S[k]) 
     return a 
 
-# Expression of the function f(S) which represents the part of the nitrogen
-# consumed by the yeast that is used for their growth (the other part is used for the 
-# synthesis of transporters)
-
-
 # Function of the second member of the model: this is the model of Malherbe
 # but with a different equation for the biomass, which is now a fraction of the 
 # nitrogen consumption whih depends on the sugar concentration (indeed the expression
