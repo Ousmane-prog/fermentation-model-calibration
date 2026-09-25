@@ -27,14 +27,14 @@ from calibration_model import CalibrationConfig
 # User configuration
 # ---------------------------------------------------------------------
 RANDOM_SEED = 42
-N_BOOT = 500
+N_BOOT = 10
 N_JOBS = 20
 PATH_DATA = './donnees'
 PARAM_FILE = "./param_CCM_model.pickle"
 METHOD_NAME = "Nelder-Mead"
 
 # Calibration subset: same fermentations as calib_new.py, no validation split.
-NO_CALIB = [1, 2, 3, 4, 6, 7, 9, 10, 11]
+NO_CALIB = [1, 2, 3, 4, 6, 7, 9, 10, 11, 12, 20]
 
 print(f"Calibration set ({len(NO_CALIB)} experiments): {NO_CALIB}")
 
