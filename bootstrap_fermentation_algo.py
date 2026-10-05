@@ -27,7 +27,7 @@ from calibration_model import CalibrationConfig
 # User configuration
 # ---------------------------------------------------------------------
 RANDOM_SEED = 42
-N_BOOT = 10
+N_BOOT = 500
 N_JOBS = 20
 PATH_DATA = './donnees'
 PARAM_FILE = "./param_CCM_model.pickle"
